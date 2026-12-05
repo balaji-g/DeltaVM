@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "deltavm"
+version = "0.1.0.dev0"
+description = "Execution plane and GPU kernels for DeltaVM — Mutable-Weight Inference Hypervisor"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "balaji-g" }]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+gpu = [
+    "torch>=2.6",
+    "triton>=3.2",
+]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["python/deltavm"]
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
+pythonpath = ["python"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

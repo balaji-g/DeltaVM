@@ -1,0 +1,16 @@
+doc-valid-idents = [
+    "DeltaVM",
+    "CoW",
+    "PCIe",
+    "NVMe",
+    "CUDA",
+    "SGMV",
+    "LaCT",
+    "LoRA",
+    "HBM",
+    "RDMA",
+    "UCX",
+    "NCCL",
+    "GPUDirect",
+    "..",
+]

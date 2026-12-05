@@ -1,0 +1,20 @@
+[package]
+name = "deltavm-cli"
+description = "Command-line interface and control-plane diagnostics for DeltaVM"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "deltavm"
+path = "src/main.rs"
+
+[dependencies]
+deltavm-core = { path = "../deltavm-core" }
+deltavm-transport = { path = "../deltavm-transport" }
+
+[lints]
+workspace = true

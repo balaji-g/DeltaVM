@@ -1,0 +1,15 @@
+[package]
+name = "deltavm-transport"
+description = "Pluggable weight-page and latent-state transport layer for DeltaVM (local DMA, NVMe, future CUDA IPC / RDMA)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+deltavm-core = { path = "../deltavm-core" }
+
+[lints]
+workspace = true

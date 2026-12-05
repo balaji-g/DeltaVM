@@ -1,0 +1,70 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.token
+.hf_token
+
+# Rust
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Python & uv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.so
+*.dylib
+
+# CUDA / Triton / Profiling
+*.cubin
+*.ptx
+*.fatbin
+*.o
+*.a
+.triton/
+*.nsys-rep
+*.ncu-rep
+*.qdrep
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+prof/
+
+# Model weights, checkpoints & datasets
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.gguf
+*.onnx
+*.parquet
+models/
+checkpoints/
+data/
+.cache/
+
+# Local OS / editor / scratch
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+scratch/
+*.log
