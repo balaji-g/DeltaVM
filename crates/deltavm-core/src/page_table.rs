@@ -1,7 +1,7 @@
 // Copyright 2026 balaji-g
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use crate::types::{AgentId, MemoryTier, PageMeta, SlotId, TimescaleClass, WeightPageId};
@@ -66,6 +66,8 @@ pub struct WeightPageTable {
     tick: u64,
     agents: HashMap<AgentId, Vec<WeightPageId>>,
     pages: HashMap<WeightPageId, PageMeta>,
+    /// O(log N) LRU index over HBM-resident pages keyed by `(last_access_tick, page_id)`.
+    hbm_lru: BTreeSet<(u64, WeightPageId)>,
 }
 
 impl WeightPageTable {
@@ -81,6 +83,7 @@ impl WeightPageTable {
             tick: 0,
             agents: HashMap::new(),
             pages: HashMap::new(),
+            hbm_lru: BTreeSet::new(),
         }
     }
 
@@ -145,6 +148,10 @@ impl WeightPageTable {
         for &page_id in &parent_slots {
             if let Some(meta) = self.pages.get_mut(&page_id) {
                 meta.refcount += 1;
+                if meta.tier == MemoryTier::Hbm {
+                    self.hbm_lru.remove(&(meta.last_access_tick, page_id));
+                    self.hbm_lru.insert((now, page_id));
+                }
                 meta.last_access_tick = now;
             }
         }
@@ -200,6 +207,10 @@ impl WeightPageTable {
                 .pages
                 .get_mut(&old_page_id)
                 .ok_or(PageTableError::PageNotFound(old_page_id))?;
+            if meta.tier == MemoryTier::Hbm {
+                self.hbm_lru.remove(&(meta.last_access_tick, old_page_id));
+                self.hbm_lru.insert((now, old_page_id));
+            }
             meta.last_access_tick = now;
             (
                 meta.refcount > 1 || meta.immutable,
@@ -244,21 +255,20 @@ impl WeightPageTable {
         let now = self.advance_tick();
         for &page_id in &slots {
             if let Some(meta) = self.pages.get_mut(&page_id) {
+                if meta.tier == MemoryTier::Hbm {
+                    self.hbm_lru.remove(&(meta.last_access_tick, page_id));
+                    self.hbm_lru.insert((now, page_id));
+                }
                 meta.last_access_tick = now;
             }
         }
         Ok(slots)
     }
 
-    /// Evict the least-recently-used HBM page to `target_tier` (typically `PinnedHost`).
+    /// Evict the least-recently-used HBM page to `target_tier` (typically `PinnedHost`) in O(log N).
     pub fn evict_lru_hbm_page(&mut self, target_tier: MemoryTier) -> Option<WeightPageId> {
         debug_assert!(target_tier != MemoryTier::Hbm);
-        let victim = self
-            .pages
-            .values()
-            .filter(|m| m.tier == MemoryTier::Hbm)
-            .min_by_key(|m| (m.last_access_tick, m.id))
-            .map(|m| m.id)?;
+        let (_, victim) = self.hbm_lru.pop_first()?;
 
         if let Some(meta) = self.pages.get_mut(&victim) {
             meta.tier = target_tier;
@@ -280,6 +290,8 @@ impl WeightPageTable {
 
         if already_hbm {
             if let Some(meta) = self.pages.get_mut(&page_id) {
+                self.hbm_lru.remove(&(meta.last_access_tick, page_id));
+                self.hbm_lru.insert((now, page_id));
                 meta.last_access_tick = now;
             }
             return Ok(false);
@@ -295,6 +307,7 @@ impl WeightPageTable {
         if let Some(meta) = self.pages.get_mut(&page_id) {
             meta.tier = MemoryTier::Hbm;
             meta.last_access_tick = now;
+            self.hbm_lru.insert((now, page_id));
             self.hbm_used_bytes += size_bytes;
         }
         Ok(true)
@@ -341,6 +354,7 @@ impl WeightPageTable {
         self.next_page_id += 1;
         if tier == MemoryTier::Hbm {
             self.hbm_used_bytes += self.page_size_bytes;
+            self.hbm_lru.insert((now, id));
         }
         self.pages.insert(
             id,
@@ -369,6 +383,7 @@ impl WeightPageTable {
         if remove {
             if let Some(removed) = self.pages.remove(&page_id) {
                 if removed.tier == MemoryTier::Hbm {
+                    self.hbm_lru.remove(&(removed.last_access_tick, page_id));
                     self.hbm_used_bytes = self.hbm_used_bytes.saturating_sub(removed.size_bytes);
                 }
             }

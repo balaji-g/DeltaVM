@@ -10,7 +10,7 @@ jobs:
     name: License & SPDX Headers
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check copyright and SPDX headers
         run: ./scripts/check_headers.sh
 
@@ -18,7 +18,7 @@ jobs:
     name: Rust Control Plane
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -31,7 +31,7 @@ jobs:
     name: Python Execution Plane (CPU Tests)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - run: uv run --extra dev ruff check python/
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run --extra dev ruff check python/ bench/
       - run: uv run --extra dev pytest
