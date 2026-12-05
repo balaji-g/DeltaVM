@@ -1,68 +1,57 @@
 # DeltaVM
 
-**A Mutable-Weight Inference Hypervisor & Zero-Text Latent Transport for Stateful AI Agents.**
+**Mutable-weight inference hypervisor for stateful AI agents on commodity GPUs.**
 
-> **Status:** Early Architecture & Phase 0 Foundation (`v0.1.0-dev`). Interfaces and benchmarks are under active development; no unverified performance claims are published until reproducible scripts exist in `bench/`.
-
----
-
-## Why DeltaVM?
-
-Modern LLM serving engines (vLLM, SGLang, TensorRT-LLM) treat **model weights as immutable, read-only constants** shared across all tenants, forcing long-lived agent state into ever-growing KV caches or external vector databases. Meanwhile, multi-agent systems communicate by collapsing internal representations into 1D English/JSON tokens over HTTP, forcing receiving models to re-tokenize and re-prefill from scratch.
-
-Recent 2025–2026 breakthroughs proved both assumptions are obsolete—yet left a wide-open software systems gap on commodity GPUs:
-
-| Layer | State of the Art (2025–2026) | Gap |
-| :--- | :--- | :--- |
-| **Algorithms** | TTT-E2E (`arXiv:2512.23675`), LaCT (`arXiv:2505.23884`), Nested Learning / Continuum Memory Systems (NeurIPS 2025), LatentMAS (`arXiv:2511.20639`), Cache-to-Cache (`arXiv:2510.03215`) | Single-tenant research scripts; no production multi-agent runtime |
-| **Custom Silicon** | Mutable Inference Accelerators (Gao et al., `arXiv:2611.18523`) | Requires custom NPU/ASIC microarchitecture |
-| **Commodity GPU OS / Hypervisor** | **DeltaVM** | Multi-tenant software hypervisor for mutable fast-weight paging, CoW weight forking, co-scheduled updates, and direct GPU-to-GPU delta/latent transport |
+> **Status:** Phase 0 complete; Phase 1 in progress (`v0.1.0-dev`). Everything under **Implemented Today** is tested in CI and/or measured on local CUDA hardware in [bench/README.md](bench/README.md). Anything marked **Planned** is not built yet.
 
 ---
 
-## Core Primitives
+## Problem
 
-1. **Virtual Weight Memory (`WeightPageTable`)**
-   Treats per-agent mutable fast-weight deltas (micro-LoRA / chunked Test-Time Training states) like OS virtual memory pages across **L0 HBM/VRAM $\leftrightarrow$ L1 Pinned Host DRAM $\leftrightarrow$ L2 NVMe**, organized by update timescale (inspired by Continuum Memory Systems).
-2. **Copy-on-Write Neural Forking (`fork()` / `snapshot()`)**
-   Branches a live agent's mutable weight pages in $O(1)$ time via page-level refcounting—allowing speculative parallel agent rollouts that mutate divergent weight states and either commit or discard cleanly.
-3. **Co-Scheduled Forward & Update Execution**
-   Dual-queue scheduler separating **latency-critical decode** from **deadline-flexible weight updates** (online LaCT-style chunks and background "sleep consolidation" passes), overlapping pinned DMA paging on dedicated CUDA streams to protect P99 token latency.
-4. **Pluggable State Transport (`latentsock` — Phase 2 / Multi-GPU)**
-   A single `StateTransport` abstraction spanning local PCIe pinned DMA and NVMe today, extending cleanly to **CUDA IPC** (co-resident models) and **UCX / NCCL / GPUDirect RDMA** (multi-GPU/multi-node) to teleport compact fast-weight deltas and projected latent/KV pages without text serialization.
+Production LLM serving engines (vLLM, SGLang, TensorRT-LLM) assume model weights are read-only and shared across all requests. Long-lived agents are forced into growing KV caches or external text stores.
+
+DeltaVM treats per-agent mutable low-rank weight deltas as virtual memory pages across **L0 GPU VRAM $\leftrightarrow$ L1 Pinned Host DRAM $\leftrightarrow$ L2 NVMe**, with copy-on-write `fork()` and a dual-queue decode/update scheduler.
 
 ---
 
-## Architecture Overview
+## Implemented Today
+
+* **Rust Control Plane (`crates/deltavm-core`, `forbid(unsafe_code)`):**
+  * `SlabPager` — 3-tier physical slot allocator (`HBM`, `PinnedHost`, `Nvme`), $O(\log N)$ `BTreeSet` LRU eviction, batch pinning (prevents intra-batch thrashing), $O(\text{slots})$ CoW `fork_agent()`, immutable `snapshot_agent()`, and refcounted reclamation.
+  * `WeightPageTable` — logical virtual weight page table used by standalone benchmarks and `deltavm selftest`.
+  * `DualQueueScheduler` — priority decode batching with deadline-guarded, chunk-capped weight updates.
+* **PyO3 Bridge (`crates/deltavm-py` $\rightarrow$ `deltavm._core`):**
+  * Exposes `SlabPager` and `DualQueueScheduler` to Python via `maturin`. Rust emits flat integer `DmaOp` and `CowCopyOp` plans—no raw GPU pointers cross the FFI boundary.
+* **GPU Execution Plane (`python/deltavm/`):**
+  * `TieredWeightPager` (`python/deltavm/runtime/pager.py`) — contiguous L0 VRAM & L1 pinned host slabs, dedicated async `dma_stream` + `cudaEvent` handoff to the caller's CUDA stream, GPU D2D CoW copies, and atomic raw-binary L2 NVMe persistence.
+  * `paged_lora_add_` (`python/deltavm/kernels/sgmv.py`) — Triton Split-K paged SGMV forward kernel using coalesced `(num_pages, rank, D_in)` / `(num_pages, rank, D_out)` layouts.
+* **Verified Benchmarks ([bench/README.md](bench/README.md)):**
+  * Reproducible scripts for 10k-agent control-plane latency, PCIe pinned DMA & dual-stream overlap, Triton SGMV roofline overhead, and 4× HBM-oversubscribed `TieredWeightPager` throughput.
+
+## Planned (Not Built Yet)
+
+* **Phase 1 (Next):** Hook `TieredWeightPager` + `DualQueueScheduler` into a frozen 1.5B–3B open-weights model with live chunked online/sleep weight updates and P99 decode isolation benchmarks.
+* **Phase 2 (`latentsock` / Multi-GPU):** Add `PeerGpu` CUDA IPC (intra-node) and UCX/RDMA (inter-node) transports for cross-GPU delta and latent handoffs.
+
+---
+
+## Architecture (Current Code)
 
 ```text
-                        ┌─────────────────────────────────────────┐
-                        │        Agent / Orchestrator API         │
-                        │  create | infer | update | fork | sleep │
-                        └────────────────────┬────────────────────┘
-                                             │
-┌────────────────────────────────────────────▼────────────────────────────────────────────┐
-│                        DeltaVM Control Plane (Rust: crates/)                            │
-│                                                                                         │
-│  ┌─────────────────────────┐  ┌─────────────────────────┐  ┌─────────────────────────┐  │
-│  │    WeightPageTable      │  │   Dual-Queue Scheduler  │  │  StateTransport Trait   │  │
-│  │ - Per-agent page maps   │  │ - Priority decode queue │  │ - LocalPinnedDma (PCIe) │  │
-│  │ - CoW refcounting/fork  │  │ - Deadline update queue │  │ - NvmeSnapshotStore     │  │
-│  │ - Multi-timescale tiers │  │ - Idle sleep triggers   │  │ - CudaIpc / UcxRdma     │  │
-│  └────────────┬────────────┘  └────────────┬────────────┘  └────────────┬────────────┘  │
-└───────────────┼────────────────────────────┼────────────────────────────┼───────────────┘
-                │                            │                            │
-┌───────────────▼────────────────────────────▼────────────────────────────▼───────────────┐
-│                 DeltaVM Execution Plane (Python / Triton / CUDA: python/)               │
-│                                                                                         │
-│  ┌───────────────────────────────────────┐  ┌────────────────────────────────────────┐  │
-│  │  Frozen Base Model + Batched SGMV     │  │  Chunked Fast-Weight Updater (LaCT /   │  │
-│  │  (Triton / CUDA multi-agent forward)  │  │  LoRA micro-steps + async DMA streams) │  │
-│  └───────────────────────────────────────┘  └────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────────────────────────────────────┘
+  Python Caller / Model Layer (caller CUDA stream)
+        │
+        ├── prepare_batch / prepare_write / fork / snapshot (PyO3: deltavm._core)
+        │         ▼
+        │   Rust Control Plane (deltavm-core: SlabPager, DualQueueScheduler)
+        │         │  returns flat integer DmaOp[] + CowCopyOp + hbm_slot[]
+        │         ▼
+        └── TieredWeightPager (python/deltavm/runtime/pager.py)
+              ├── dma_stream: async H2D/D2H (L0 VRAM <-> L1 Pinned DRAM) + L2 NVMe
+              ├── cudaEvent handoff -> caller stream (zero CPU stall on L0<->L1)
+              └── paged_lora_add_ (Triton SGMV kernel over L0 VRAM slabs)
 ```
 
-See [docs/RFC-001-architecture.md](docs/RFC-001-architecture.md) for the complete system design, memory-tier calculations, invariants, and phase gates.
+See [docs/RFC-001-architecture.md](docs/RFC-001-architecture.md) for invariants, memory math, and phase gates.
 
 ---
 
@@ -71,41 +60,49 @@ See [docs/RFC-001-architecture.md](docs/RFC-001-architecture.md) for the complet
 ```text
 DeltaVM/
 ├── crates/
-│   ├── deltavm-core/       # WeightPageTable, CoW fork/snapshot, timescale tiering, scheduler
-│   ├── deltavm-transport/  # StateTransport trait (in-memory, pinned DMA, NVMe, future RDMA)
-│   └── deltavm-cli/        # CLI entrypoint & diagnostics
+│   ├── deltavm-core/       # WeightPageTable, SlabPager, DualQueueScheduler + bench_page_table
+│   ├── deltavm-py/         # PyO3 extension module (deltavm._core)
+│   ├── deltavm-transport/  # StateTransport trait + InMemory & FsSnapshot backends
+│   └── deltavm-cli/        # CLI entrypoint (`deltavm selftest`)
 ├── python/
-│   └── deltavm/            # PyTorch / Triton / CUDA execution plane & micro-LoRA/TTT kernels
-├── bench/                  # Reproducible hardware & runtime benchmarks
-├── docs/                   # Architecture RFCs and design notes
-└── scripts/                # License header & hygiene checks
+│   ├── deltavm/
+│   │   ├── memory.py       # Delta footprint estimation helpers
+│   │   ├── kernels/sgmv.py # Triton coalesced Split-K paged SGMV kernel
+│   │   └── runtime/pager.py# TieredWeightPager (HBM <-> Pinned DRAM <-> NVMe)
+│   └── tests/              # CPU PyO3/memory tests + CUDA SGMV/pager integration tests
+├── bench/                  # Reproducible benchmarks & recorded hardware baselines
+├── docs/                   # Architecture RFCs
+└── scripts/                # Copyright & SPDX header check
 ```
 
 ---
 
-## Roadmap
+## Quickstart
 
-* **Phase 0 — Foundation & Hardware Microbenchmarks *(current)***
-  * Rust control-plane core (`WeightPageTable`, CoW `fork()`, tiered eviction, `StateTransport` trait) with full unit/property tests.
-  * Reproducible `bench/` measuring pinned H2D/D2H weight-page DMA latency, NVMe snapshot I/O, and batched Triton SGMV kernel overhead on a single GPU.
-* **Phase 1 — Single-GPU Mutable-Weight Hypervisor**
-  * End-to-end serving over a frozen open-weights backbone (1.5B–8B) with 100+ concurrent stateful agents paged across `VRAM ↔ Pinned DRAM ↔ NVMe`.
-  * Dual-queue decode vs. online/sleep weight-update scheduler with P99 TTFT/TPOT isolation benchmarks.
-* **Phase 2 — Multi-GPU & `latentsock` Zero-Text Tensor Bus**
-  * CUDA IPC local transport for co-resident heterogeneous models, followed by UCX / NCCL / GPUDirect RDMA transport across multi-GPU nodes.
-  * Fast-weight delta & projected KV-cache teleportation with target-side safety guards.
+```bash
+# Rust checks & tests
+cargo test --workspace
+cargo run --bin deltavm -- selftest
+
+# Python checks & CPU tests (builds deltavm._core automatically via maturin)
+uv run --extra dev ruff check python/ bench/
+uv run --extra dev pytest
+
+# GPU tests & benchmarks (requires NVIDIA CUDA GPU)
+uv sync --extra dev --extra gpu
+TRITON_DEFAULT_FP_FUSION=1 .venv/bin/pytest -v
+TRITON_DEFAULT_FP_FUSION=1 .venv/bin/python bench/bench_pager.py
+```
 
 ---
 
-## Academic & Hardware Lineage
+## References
 
-DeltaVM builds its systems architecture on top of five converging research threads:
-
-1. **End-to-End Test-Time Training for Long Context (TTT-E2E)** — Tandon, Dalal, ..., Sun et al. (Stanford, NVIDIA, UC Berkeley, Dec 2025; [`arXiv:2512.23675`](https://arxiv.org/abs/2512.23675)). Compresses sliding-window overflow into mutating fast weights via test-time next-token prediction with constant inference latency.
-2. **Test-Time Training Done Right (LaCT)** — Zhang et al. (MIT & Adobe Research, May 2025; [`arXiv:2505.23884`](https://arxiv.org/abs/2505.23884)). Enables high GPU utilization for nonlinear fast-weight updates via large-chunk (2K–1M token) updates.
-3. **Mutable Inference: Architecting LLM Accelerators for Inference-Time Learning** — Gao, Dai, Morsali, Huo, Stan (Nov 2026; [`arXiv:2611.18523`](https://arxiv.org/abs/2611.18523)). Formalizes hardware co-execution of latency-critical forward decode and deadline-flexible inference-time weight updates.
-4. **Nested Learning & Continuum Memory Systems (Titans / Hope)** — Behrouz, Razaviyayn, Zhong, Mirrokni (Google Research, NeurIPS 2025). Introduces multi-timescale memory hierarchies separating fast online session weights from slower background consolidation to mitigate catastrophic forgetting.
-5. **Latent Multi-Agent Communication (LatentMAS & Cache-to-Cache)** — Zou et al. ([`arXiv:2511.20639`](https://arxiv.org/abs/2511.20639)) and Fu et al. ([`arXiv:2510.03215`](https://arxiv.org/abs/2510.03215)). Demonstrates direct latent and KV-cache handoff between collaborative models without intermediate text serialization.
+1. **TTT-E2E** — Tandon, Dalal, ..., Sun et al. (Dec 2025; [`arXiv:2512.23675`](https://arxiv.org/abs/2512.23675)).
+2. **LaCT** — Zhang et al. (May 2025; [`arXiv:2505.23884`](https://arxiv.org/abs/2505.23884)).
+3. **Mutable Inference** — Gao, Dai, Morsali, Huo, Stan (Nov 2026; [`arXiv:2611.18523`](https://arxiv.org/abs/2611.18523)).
+4. **Nested Learning & Continuum Memory Systems** — Behrouz, Razaviyayn, Zhong, Mirrokni (Google Research, NeurIPS 2025).
+5. **LatentMAS & Cache-to-Cache** — Zou et al. ([`arXiv:2511.20639`](https://arxiv.org/abs/2511.20639)), Fu et al. ([`arXiv:2510.03215`](https://arxiv.org/abs/2510.03215)).
 
 ---
 

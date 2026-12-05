@@ -344,8 +344,8 @@ impl PyDualQueueScheduler {
     }
 }
 
-#[pymodule]
-fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pymodule(name = "_core")]
+fn core_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDmaOp>()?;
     m.add_class::<PyCowCopyOp>()?;
     m.add_class::<PyBatchPlan>()?;
