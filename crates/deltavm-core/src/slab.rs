@@ -688,9 +688,9 @@ mod tests {
         let mut pager = SlabPager::new(2, 4, 2);
 
         let (a1, ops1, _) = pager.create_agent(TimescaleClass::Fast).unwrap();
-        assert!(ops1.is_empty());
+        assert_eq!(ops1.len(), 0);
         let (a2, ops2, _) = pager.create_agent(TimescaleClass::Fast).unwrap();
-        assert!(ops2.is_empty());
+        assert_eq!(ops2.len(), 0);
 
         // Creating a3 evicts a1 from HBM -> PinnedHost.
         let (a3, ops3, _) = pager.create_agent(TimescaleClass::Fast).unwrap();

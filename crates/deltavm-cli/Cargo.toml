@@ -14,7 +14,6 @@ path = "src/main.rs"
 
 [dependencies]
 deltavm-core = { path = "../deltavm-core" }
-deltavm-transport = { path = "../deltavm-transport" }
 
 [lints]
 workspace = true
