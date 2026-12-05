@@ -18,6 +18,12 @@ TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu python bench/bench_sgmv.py
 
 # 4. Phase 1 end-to-end TieredWeightPager (Rust PyO3 + async CUDA DMA + Triton SGMV)
 TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu python bench/bench_pager.py
+
+# 5. Phase 1 DeltaVMEngine (frozen Transformer + online fast-weight updates + DualQueueScheduler)
+TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu python bench/bench_engine.py
+
+# 6. Phase 2 latentsock (2-process CUDA IPC + LatentGuard + CrossModelProjector)
+TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu python bench/bench_latentsock.py
 ```
 
 ---
@@ -82,3 +88,24 @@ TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu python bench/bench_pager.py
 | L1 Pinned-Host miss step (evict + H2D DMA + 4× SGMV) | 1134.0 | 1902.7 | 1,236 D2H evicts + 1,028 H2D loads |
 | 64-way CoW `fork_agent` (Python $\rightarrow$ Rust PyO3) | 0.33 / fork | — | `21.3 µs` total, zero GPU bytes copied |
 | CoW write fault (Rust fault + GPU D2D copy) | 40.5 | 119.4 | Verified bit-exact parent/sibling isolation |
+
+### 5. Phase 1 `DeltaVMEngine` Co-Scheduled Inference (`bench_engine.py`)
+
+*Config:* 12-layer `hidden=1024` BF16 `FrozenBackbone`, rank-8 fast weights, 32 stateful agents inside an 8-agent HBM pool (**4× oversubscription**), decode batch `B=8`, interleaved with 48-token × 4-step AdamW fast-weight updates via `DualQueueScheduler`.
+
+| Metric | p50 | p99 | Notes |
+| :--- | ---: | ---: | :--- |
+| Decode-only (`B=8` hot) | 13.07 ms | 13.69 ms | Batched Triton SGMV |
+| Co-scheduled decode (`B=8`) | 13.77 ms | 15.99 ms | Interleaved with live updates |
+| Co-scheduled update (48 tokens × 4 steps) | 113.03 ms | 117.54 ms | FP32 master fast weights |
+| Online fast-weight learning | 7.865 $\rightarrow$ 6.158 | — | **21.7% avg loss reduction** in 4 steps |
+
+### 6. Phase 2 `latentsock` Cross-Process CUDA IPC (`bench_latentsock.py`)
+
+*Config:* Two separate OS processes (`spawn`) transferring a **9.0 MiB** BF16 fast-weight delta tensor (`(36, 4, 16, 2048)`), plus `LatentGuard` + `CrossModelProjector` (`256` tokens, `2048 -> hub 512 -> 4096`, BF16).
+
+| Metric | p50 (µs) | p99 (µs) | Notes |
+| :--- | ---: | ---: | :--- |
+| 9 MiB Delta CUDA IPC (2 OS processes) | 1065.1 | 5254.9 | Zero host-DRAM copy |
+| 9 MiB Delta Host D2H + H2D baseline | 2857.4 | 4545.1 | **2.68× slower** than CUDA IPC |
+| `LatentGuard` + `CrossModelProjector` | 826.3 | — | `2048 -> 512 -> 4096` BF16 (`256` tokens) |

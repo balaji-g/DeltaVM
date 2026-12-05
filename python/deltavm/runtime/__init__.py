@@ -3,6 +3,13 @@
 
 """Runtime execution components for DeltaVM."""
 
+from deltavm.runtime.engine import DeltaVMEngine, FrozenBackbone, ModelConfig, StepMetrics
 from deltavm.runtime.pager import TieredWeightPager
 
-__all__ = ["TieredWeightPager"]
+__all__ = [
+    "DeltaVMEngine",
+    "FrozenBackbone",
+    "ModelConfig",
+    "StepMetrics",
+    "TieredWeightPager",
+]

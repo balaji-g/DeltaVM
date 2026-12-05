@@ -1,6 +1,6 @@
 # RFC-001: DeltaVM Core Architecture
 
-* **Status:** Active (Phase 0 Complete; Phase 1 Pager & PyO3 Bridge Implemented)
+* **Status:** Active (Phase 0 & Phase 1 Complete on Single GPU; Phase 2 Intra-Node `latentsock` Implemented)
 * **Author:** balaji-g
 * **License:** Apache-2.0
 
@@ -125,9 +125,17 @@ All three empirical gates passed on RTX 5070 Ti (`sm_120`, CUDA 13.2) — full t
 2. **PCIe pinned DMA & overlap:** PASS — `70.7%` overlap efficiency hiding a 9 MiB H2D prefetch behind active BF16 GEMMs even on a power-capped laptop PCIe link.
 3. **Triton paged SGMV (`< 15%` at `B=8..16`):** PASS — coalesced `(pages, rank, D_in)` + Split-K achieved `11.0%–13.0%` (`D=2048, r=8`) and `8.1%–14.7%` (`D=4096, r=16`), with `max_abs_err = 0.000000` vs. FP32 reference.
 
-### Phase 1 — **IN PROGRESS**
+### Phase 1 — **COMPLETE (Single GPU)**
 * [x] `SlabPager` 3-tier allocator + `deltavm-py` PyO3 bridge + `TieredWeightPager` async GPU runtime (verified bit-exact across 16-agent 3-tier thrashing and CoW fork isolation).
-* [ ] End-to-end frozen 1.5B–3B model wrapper with live online/sleep fast-weight updates driven by `DualQueueScheduler` and P99 decode latency benchmarks.
+* [x] `DeltaVMEngine` frozen Transformer runtime + FP32-master AdamW online/sleep fast-weight updates + `DualQueueScheduler` co-execution (verified CoW learning isolation and measured P50/P99 decode isolation in [bench/README.md](../bench/README.md)).
 
-### Phase 2 (`latentsock` / Multi-GPU) — **PLANNED**
-* `PeerGpu` transport over CUDA IPC (intra-node) and UCX / NCCL / GPUDirect RDMA (inter-node) for fast-weight delta and projected KV/latent handoffs.
+### Phase 2 (`latentsock` / Multi-GPU) — **INTRA-NODE IMPLEMENTED; MULTI-NODE PLANNED**
+* [x] Zero-copy cross-process CUDA IPC delta handoff + `LatentGuard` (NaN/Inf rejection & norm clamping) + `CrossModelProjector` (`d_src -> hub -> d_dst`), verified in `test_latentsock.py` and `bench_latentsock.py`.
+* [ ] Inter-node `PeerGpu` transport over UCX / NCCL / GPUDirect RDMA for multi-GPU clusters.
+
+```mermaid
+flowchart LR
+    Src["Source Agent Process\n(GPU VRAM Delta / Latent)"] -->|"CUDA IPC handle\n(zero host copy)"| Guard["LatentGuard\nfinite check + L2 clamp"]
+    Guard --> Proj["CrossModelProjector\nd_src -> hub_dim -> d_dst"]
+    Proj --> Dst["Receiver Model Process\n(GPU VRAM)"]
+```

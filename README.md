@@ -1,37 +1,43 @@
 # DeltaVM
 
-**Mutable-weight inference hypervisor for stateful AI agents on commodity GPUs.**
+**Mutable-weight inference hypervisor and zero-text tensor transport for stateful AI agents on commodity GPUs.**
 
-> **Status:** Phase 0 complete; Phase 1 in progress (`v0.1.0-dev`). Everything under **Implemented Today** is tested in CI and/or measured on local CUDA hardware in [bench/README.md](bench/README.md). Anything marked **Planned** is not built yet.
+> **Status:** Phase 0 & Phase 1 complete on single GPU; Phase 2 intra-node CUDA IPC (`latentsock`) implemented (`v0.1.0-dev`). Every claim below matches tested code in CI and measured local GPU scripts in [bench/README.md](bench/README.md).
 
 ---
 
 ## Problem
 
-Production LLM serving engines (vLLM, SGLang, TensorRT-LLM) assume model weights are read-only and shared across all requests. Long-lived agents are forced into growing KV caches or external text stores.
+Production LLM serving engines (vLLM, SGLang, TensorRT-LLM) assume model weights are read-only and shared across all requests, forcing long-lived agent state into growing KV caches or external text stores. Multi-agent pipelines then serialize internal states into JSON/English over HTTP.
 
-DeltaVM treats per-agent mutable low-rank weight deltas as virtual memory pages across **L0 GPU VRAM $\leftrightarrow$ L1 Pinned Host DRAM $\leftrightarrow$ L2 NVMe**, with copy-on-write `fork()` and a dual-queue decode/update scheduler.
+DeltaVM provides:
+1. **Virtual Weight Memory:** Per-agent mutable low-rank weight deltas paged across **L0 GPU VRAM $\leftrightarrow$ L1 Pinned Host DRAM $\leftrightarrow$ L2 NVMe** with $O(\text{slots})$ copy-on-write `fork()`.
+2. **Co-Scheduled Mutable Inference:** Priority decode batches + deadline-guarded online/sleep fast-weight updates on a frozen Transformer backbone.
+3. **Zero-Text Tensor Transport (`latentsock`):** Cross-process zero-copy CUDA IPC tensor handoffs with target-side safety guarding (`LatentGuard`) and cross-model hub projection (`CrossModelProjector`).
 
 ---
 
 ## Implemented Today
 
 * **Rust Control Plane (`crates/deltavm-core`, `forbid(unsafe_code)`):**
-  * `SlabPager` — 3-tier physical slot allocator (`HBM`, `PinnedHost`, `Nvme`), $O(\log N)$ `BTreeSet` LRU eviction, batch pinning (prevents intra-batch thrashing), $O(\text{slots})$ CoW `fork_agent()`, immutable `snapshot_agent()`, and refcounted reclamation.
-  * `WeightPageTable` — logical virtual weight page table used by standalone benchmarks and `deltavm selftest`.
+  * `SlabPager` — 3-tier physical slot allocator (`HBM`, `PinnedHost`, `Nvme`), $O(\log N)$ `BTreeSet` LRU eviction, batch pinning, $O(\text{slots})$ CoW `fork_agent()`, immutable `snapshot_agent()`, and refcounted reclamation.
   * `DualQueueScheduler` — priority decode batching with deadline-guarded, chunk-capped weight updates.
+  * `WeightPageTable` — logical virtual weight page table (`deltavm selftest` & 10k-agent benchmark).
 * **PyO3 Bridge (`crates/deltavm-py` $\rightarrow$ `deltavm._core`):**
-  * Exposes `SlabPager` and `DualQueueScheduler` to Python via `maturin`. Rust emits flat integer `DmaOp` and `CowCopyOp` plans—no raw GPU pointers cross the FFI boundary.
-* **GPU Execution Plane (`python/deltavm/`):**
-  * `TieredWeightPager` (`python/deltavm/runtime/pager.py`) — contiguous L0 VRAM & L1 pinned host slabs, dedicated async `dma_stream` + `cudaEvent` handoff to the caller's CUDA stream, GPU D2D CoW copies, and atomic raw-binary L2 NVMe persistence.
-  * `paged_lora_add_` (`python/deltavm/kernels/sgmv.py`) — Triton Split-K paged SGMV forward kernel using coalesced `(num_pages, rank, D_in)` / `(num_pages, rank, D_out)` layouts.
-* **Verified Benchmarks ([bench/README.md](bench/README.md)):**
-  * Reproducible scripts for 10k-agent control-plane latency, PCIe pinned DMA & dual-stream overlap, Triton SGMV roofline overhead, and 4× HBM-oversubscribed `TieredWeightPager` throughput.
+  * Exposes `SlabPager` and `DualQueueScheduler` via `maturin`. Rust emits flat integer `DmaOp` and `CowCopyOp` plans—no raw GPU pointers cross the FFI boundary.
+* **Single-GPU Runtime (`python/deltavm/`):**
+  * `TieredWeightPager` (`runtime/pager.py`) — L0 VRAM & L1 pinned host slabs, dedicated async `dma_stream` + `cudaEvent` handoff, GPU D2D CoW copies, and atomic raw-binary L2 NVMe files.
+  * `paged_lora_add_` (`kernels/sgmv.py`) — Triton Split-K paged SGMV kernel with coalesced `(num_pages, rank, D_in)` / `(num_pages, rank, D_out)` layouts.
+  * `DeltaVMEngine` (`runtime/engine.py`) — frozen BF16 Transformer backbone + batched SGMV decode + FP32-master AdamW online/sleep fast-weight updates + `DualQueueScheduler` loop.
+* **Intra-Node `latentsock` (`python/deltavm/transport/latentsock.py`):**
+  * `PacketMetadata` + cross-process zero-copy CUDA IPC tensor handoff (`test_latentsock.py`, `bench_latentsock.py`).
+  * `LatentGuard` — rejects NaN/Inf and L2-norm-clamps foreign latent/delta tensors.
+  * `CrossModelProjector` — `d_src -> hub_dim -> d_dst` adapter (`2N` scaling) composed with `LatentGuard`.
 
-## Planned (Not Built Yet)
+## Planned (Multi-GPU / Next)
 
-* **Phase 1 (Next):** Hook `TieredWeightPager` + `DualQueueScheduler` into a frozen 1.5B–3B open-weights model with live chunked online/sleep weight updates and P99 decode isolation benchmarks.
-* **Phase 2 (`latentsock` / Multi-GPU):** Add `PeerGpu` CUDA IPC (intra-node) and UCX/RDMA (inter-node) transports for cross-GPU delta and latent handoffs.
+* HuggingFace checkpoint loader adapter (attaching `DeltaVMEngine` directly to pretrained Qwen/Llama weights without copying base tensors).
+* Inter-node **UCX / NCCL / GPUDirect RDMA** backend behind `StateTransport` & `latentsock` for multi-GPU clusters.
 
 ---
 
@@ -39,11 +45,12 @@ DeltaVM treats per-agent mutable low-rank weight deltas as virtual memory pages 
 
 ```mermaid
 flowchart TB
-    Caller["Python Caller / Model Layer\n(caller CUDA stream)"]
+    Caller["Agent / Application Layer\n(caller CUDA stream)"]
+    Engine["DeltaVMEngine\nFrozenBackbone + online/sleep updater"]
     PyO3["deltavm._core (PyO3 Bridge)"]
 
     subgraph Rust["Rust Control Plane (crates/deltavm-core, forbid unsafe)"]
-        SP["SlabPager\n3-tier slots · O(log N) LRU · CoW refcounts"]
+        SP["SlabPager\n3-tier slots · O(log N) LRU · CoW"]
         DQS["DualQueueScheduler\npriority decode · deadline updates"]
     end
 
@@ -51,15 +58,17 @@ flowchart TB
         Pager["TieredWeightPager"]
         DMA["dma_stream\nasync H2D / D2H + cudaEvent"]
         SGMV["paged_lora_add_\nTriton Split-K SGMV"]
+        LS["latentsock\nCUDA IPC · LatentGuard · CrossModelProjector"]
     end
 
     subgraph Tiers["Memory Tiers"]
-        L0["L0 GPU VRAM Slabs\nA: (slots, r, D_in) · B: (slots, r, D_out)"]
-        L1["L1 Pinned Host DRAM\npage-locked DMA pool"]
-        L2["L2 Local NVMe\natomic raw .dvm files"]
+        L0["L0 GPU VRAM Slabs"]
+        L1["L1 Pinned Host DRAM"]
+        L2["L2 Local NVMe (.dvm)"]
     end
 
-    Caller -->|"create / fork / prepare_batch / mutate"| PyO3
+    Caller --> Engine
+    Engine -->|"submit_decode / submit_update / fork"| PyO3
     PyO3 --> SP
     PyO3 --> DQS
     SP -->|"integer DmaOp[] · CowCopyOp · hbm_slot[]"| Pager
@@ -69,10 +78,11 @@ flowchart TB
     DMA <-->|"cold spill / load"| L2
     DMA -->|"cudaEvent ready"| SGMV
     L0 --> SGMV
-    SGMV -->|"y += scale * (x A^T B)"| Caller
+    SGMV --> Engine
+    L0 <-->|"zero-copy cross-process IPC"| LS
 ```
 
-See [docs/RFC-001-architecture.md](docs/RFC-001-architecture.md) for invariants, memory math, and phase gates.
+See [docs/RFC-001-architecture.md](docs/RFC-001-architecture.md) for invariants, stream-ordering sequence diagrams, and phase gates.
 
 ---
 
@@ -87,11 +97,13 @@ DeltaVM/
 │   └── deltavm-cli/        # CLI entrypoint (`deltavm selftest`)
 ├── python/
 │   ├── deltavm/
-│   │   ├── memory.py       # Delta footprint estimation helpers
-│   │   ├── kernels/sgmv.py # Triton coalesced Split-K paged SGMV kernel
-│   │   └── runtime/pager.py# TieredWeightPager (HBM <-> Pinned DRAM <-> NVMe)
-│   └── tests/              # CPU PyO3/memory tests + CUDA SGMV/pager integration tests
-├── bench/                  # Reproducible benchmarks & recorded hardware baselines
+│   │   ├── memory.py              # Delta footprint estimation helpers
+│   │   ├── kernels/sgmv.py        # Triton coalesced Split-K paged SGMV kernel
+│   │   ├── runtime/pager.py       # TieredWeightPager (HBM <-> Pinned DRAM <-> NVMe)
+│   │   ├── runtime/engine.py      # DeltaVMEngine (frozen backbone + online/sleep updates)
+│   │   └── transport/latentsock.py# PacketMetadata, LatentGuard, CrossModelProjector
+│   └── tests/                     # CPU PyO3/unit tests + CUDA SGMV/pager/engine/IPC tests
+├── bench/                  # Reproducible benchmarks & RTX 5070 Ti baselines
 ├── docs/                   # Architecture RFCs
 └── scripts/                # Copyright & SPDX header check
 ```
@@ -105,14 +117,15 @@ DeltaVM/
 cargo test --workspace
 cargo run --bin deltavm -- selftest
 
-# Python checks & CPU tests (builds deltavm._core automatically via maturin)
+# Python checks & CPU tests (builds deltavm._core via maturin)
 uv run --extra dev ruff check python/ bench/
 uv run --extra dev pytest
 
-# GPU tests & benchmarks (requires NVIDIA CUDA GPU)
+# Full GPU test suite & benchmarks (requires NVIDIA CUDA GPU)
 uv sync --extra dev --extra gpu
 TRITON_DEFAULT_FP_FUSION=1 .venv/bin/pytest -v
-TRITON_DEFAULT_FP_FUSION=1 .venv/bin/python bench/bench_pager.py
+TRITON_DEFAULT_FP_FUSION=1 .venv/bin/python bench/bench_engine.py
+TRITON_DEFAULT_FP_FUSION=1 .venv/bin/python bench/bench_latentsock.py
 ```
 
 ---

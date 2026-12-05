@@ -146,6 +146,18 @@ class TieredWeightPager:
                 path.unlink()
         return len(freed_pages)
 
+    def prepare_write_slot(self, agent_id: int, slot_id: int) -> tuple[int, bool]:
+        """Prepare a single logical slot in HBM for mutation (performing CoW D2D copy if shared).
+
+        Returns ``(target_hbm_slot, did_cow)``.
+        """
+        plan = self._pager.prepare_write(agent_id, slot_id)
+        self._execute_dma_ops(plan.dma_ops)
+        did_cow = plan.cow_copy is not None
+        if plan.cow_copy is not None:
+            self._execute_cow_copy(plan.cow_copy)
+        return plan.target_hbm_slot, did_cow
+
     def mutate_slot(
         self,
         agent_id: int,
@@ -156,13 +168,7 @@ class TieredWeightPager:
 
         Returns ``True`` if a Copy-on-Write fault occurred, ``False`` if mutated in place.
         """
-        plan = self._pager.prepare_write(agent_id, slot_id)
-        self._execute_dma_ops(plan.dma_ops)
-
-        did_cow = plan.cow_copy is not None
-        if plan.cow_copy is not None:
-            self._execute_cow_copy(plan.cow_copy)
-        target = plan.target_hbm_slot
+        target, did_cow = self.prepare_write_slot(agent_id, slot_id)
         mutate_fn(self.a_hbm[target], self.b_hbm[target])
         return did_cow
 
