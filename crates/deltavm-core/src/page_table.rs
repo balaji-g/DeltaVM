@@ -267,7 +267,7 @@ impl WeightPageTable {
 
     /// Evict the least-recently-used HBM page to `target_tier` (typically `PinnedHost`) in O(log N).
     pub fn evict_lru_hbm_page(&mut self, target_tier: MemoryTier) -> Option<WeightPageId> {
-        debug_assert!(target_tier != MemoryTier::Hbm);
+        debug_assert_ne!(target_tier, MemoryTier::Hbm);
         let (_, victim) = self.hbm_lru.pop_first()?;
 
         if let Some(meta) = self.pages.get_mut(&victim) {
