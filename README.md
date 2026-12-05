@@ -69,7 +69,7 @@ flowchart TB
     L0 <-->|"zero-copy cross-process IPC"| LS
 ```
 
-See [docs/RFC-001-architecture.md](docs/RFC-001-architecture.md) for invariants, stream-sync diagrams, and phase gates.
+See [docs/RFC-001-architecture.md](docs/RFC-001-architecture.md) for invariants and stream-sync diagrams, and [docs/ROADMAP.md](docs/ROADMAP.md) for gate-driven milestones (M1–M4).
 
 ---
 
