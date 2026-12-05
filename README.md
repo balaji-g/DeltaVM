@@ -37,18 +37,39 @@ DeltaVM treats per-agent mutable low-rank weight deltas as virtual memory pages 
 
 ## Architecture (Current Code)
 
-```text
-  Python Caller / Model Layer (caller CUDA stream)
-        │
-        ├── prepare_batch / prepare_write / fork / snapshot (PyO3: deltavm._core)
-        │         ▼
-        │   Rust Control Plane (deltavm-core: SlabPager, DualQueueScheduler)
-        │         │  returns flat integer DmaOp[] + CowCopyOp + hbm_slot[]
-        │         ▼
-        └── TieredWeightPager (python/deltavm/runtime/pager.py)
-              ├── dma_stream: async H2D/D2H (L0 VRAM <-> L1 Pinned DRAM) + L2 NVMe
-              ├── cudaEvent handoff -> caller stream (zero CPU stall on L0<->L1)
-              └── paged_lora_add_ (Triton SGMV kernel over L0 VRAM slabs)
+```mermaid
+flowchart TB
+    Caller["Python Caller / Model Layer\n(caller CUDA stream)"]
+    PyO3["deltavm._core (PyO3 Bridge)"]
+
+    subgraph Rust["Rust Control Plane (crates/deltavm-core, forbid unsafe)"]
+        SP["SlabPager\n3-tier slots · O(log N) LRU · CoW refcounts"]
+        DQS["DualQueueScheduler\npriority decode · deadline updates"]
+    end
+
+    subgraph Exec["GPU Execution Plane (python/deltavm)"]
+        Pager["TieredWeightPager"]
+        DMA["dma_stream\nasync H2D / D2H + cudaEvent"]
+        SGMV["paged_lora_add_\nTriton Split-K SGMV"]
+    end
+
+    subgraph Tiers["Memory Tiers"]
+        L0["L0 GPU VRAM Slabs\nA: (slots, r, D_in) · B: (slots, r, D_out)"]
+        L1["L1 Pinned Host DRAM\npage-locked DMA pool"]
+        L2["L2 Local NVMe\natomic raw .dvm files"]
+    end
+
+    Caller -->|"create / fork / prepare_batch / mutate"| PyO3
+    PyO3 --> SP
+    PyO3 --> DQS
+    SP -->|"integer DmaOp[] · CowCopyOp · hbm_slot[]"| Pager
+    Pager --> DMA
+    DMA <-->|"async PCIe DMA"| L0
+    DMA <-->|"pinned copy"| L1
+    DMA <-->|"cold spill / load"| L2
+    DMA -->|"cudaEvent ready"| SGMV
+    L0 --> SGMV
+    SGMV -->|"y += scale * (x A^T B)"| Caller
 ```
 
 See [docs/RFC-001-architecture.md](docs/RFC-001-architecture.md) for invariants, memory math, and phase gates.

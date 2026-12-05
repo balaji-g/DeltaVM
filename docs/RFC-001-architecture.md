@@ -50,16 +50,42 @@ See [bench/README.md](../bench/README.md) for measured PCIe DMA bandwidth and du
    * `caller_stream.wait_event(ready_evt)` runs after queuing DMA ops so compute kernels never read incomplete H2D transfers.
    * Cold L2 NVMe file I/O synchronizes `dma_stream` before CPU reads/writes a pinned host staging slot and writes files atomically (`.dvm.tmp` + `os.replace`) as raw tensor bytes (no pickle).
 
+```mermaid
+sequenceDiagram
+    participant Caller as Caller (caller CUDA stream)
+    participant Rust as SlabPager (Rust via PyO3)
+    participant DMA as dma_stream (PCIe / NVMe)
+    participant GPU as paged_lora_add_ (Triton)
+
+    Caller->>Rust: prepare_batch(agent_ids)
+    Note over Rust: Pin batch pages, pick unpinned O(log N) LRU victims
+    Rust-->>Caller: BatchPlan(dma_ops[], agent_hbm_slots[])
+    Caller->>DMA: dma_stream.wait_stream(caller_stream)
+    DMA->>DMA: Async EvictHbmToHost (D2H) + LoadHostToHbm (H2D)
+    DMA-->>Caller: ready_evt.record(dma_stream)
+    Caller->>GPU: caller_stream.wait_event(ready_evt)
+    Caller->>GPU: paged_lora_add_(y, x, a_hbm, b_hbm, hbm_slots)
+```
+
 ### 3.3 Copy-on-Write `fork()` and `snapshot()`
 
-```text
-Parent A: [ Page 10 (rc=1) | Page 11 (rc=1) ]
-              │  fork_agent(A) -> Child B  (O(slots), zero GPU bytes copied)
-Parent A: [ Page 10 (rc=2) | Page 11 (rc=2) ]
-Child  B: [ Page 10 (rc=2) | Page 11 (rc=2) ]
-              │  prepare_write(B, slot=1)  (pins Page 11 in HBM, allocates Page 12)
-Parent A: [ Page 10 (rc=2) | Page 11 (rc=1) ]
-Child  B: [ Page 10 (rc=2) | Page 12 (rc=1) ]  + GPU D2D CowCopyOp(11 -> 12)
+```mermaid
+flowchart LR
+    subgraph Before["After fork_agent(A) -> B (zero GPU bytes copied)"]
+        A1["Agent A"] --> P10a["Page 10 (rc=2)"]
+        A1 --> P11a["Page 11 (rc=2)"]
+        B1["Agent B"] --> P10a
+        B1 --> P11a
+    end
+
+    subgraph After["After prepare_write(B, slot=1) -> CowCopyOp(11 -> 12)"]
+        A2["Agent A"] --> P10b["Page 10 (rc=2)"]
+        A2 --> P11b["Page 11 (rc=1, untouched)"]
+        B2["Agent B"] --> P10b
+        B2 --> P12b["Page 12 (rc=1, D2D copy + mutate)"]
+    end
+
+    Before -->|"CoW write fault"| After
 ```
 
 `snapshot_agent(agent)` marks mapped pages immutable and writes raw tensor bytes to L2 NVMe. Any subsequent write triggers CoW even when `refcount == 1`.
@@ -75,6 +101,19 @@ Pages carry `Fast`, `Medium`, or `Slow` tags (inspired by *Continuum Memory Syst
 Implemented in `crates/deltavm-core/src/scheduler.rs` and exposed via `deltavm._core.DualQueueScheduler`:
 * **Priority Decode Queue:** Preempts updates whenever no update has reached its staleness `deadline_tick`.
 * **Deadline-Flexible Update Queue:** Runs in idle bubbles or at `deadline_tick`; oversized updates are split at `max_update_tokens_per_tick` to bound per-tick latency.
+
+```mermaid
+flowchart TD
+    Tick["next_step() (tick += 1)"] --> Dead{"Any update with\ndeadline_tick <= tick?"}
+    Dead -->|"Yes"| Cap1["Cap chunk to max_update_tokens_per_tick\n(re-queue remainder)"]
+    Cap1 --> OutU1["Return WeightUpdate"]
+    Dead -->|"No"| Dec{"decode_queue\nnon-empty?"}
+    Dec -->|"Yes"| OutD["Pop up to max_decode_batch\nReturn DecodeBatch"]
+    Dec -->|"No"| Upd{"update_queue\nnon-empty?"}
+    Upd -->|"Yes"| Cap2["Cap chunk to max_update_tokens_per_tick"]
+    Cap2 --> OutU2["Return WeightUpdate (idle bubble)"]
+    Upd -->|"No"| OutI["Return Idle"]
+```
 
 ---
 
