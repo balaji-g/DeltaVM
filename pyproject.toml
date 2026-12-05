@@ -17,6 +17,10 @@ gpu = [
     "torch>=2.6",
     "triton>=3.2",
 ]
+hf = [
+    "transformers>=4.48",
+    "safetensors>=0.4",
+]
 dev = [
     "pytest>=8.3",
     "ruff>=0.8",

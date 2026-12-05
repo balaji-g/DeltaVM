@@ -127,7 +127,8 @@ All three empirical gates passed on RTX 5070 Ti (`sm_120`, CUDA 13.2) — full t
 
 ### Phase 1 — **COMPLETE (Single GPU)**
 * [x] `SlabPager` 3-tier allocator + `deltavm-py` PyO3 bridge + `TieredWeightPager` async GPU runtime (verified bit-exact across 16-agent 3-tier thrashing and CoW fork isolation).
-* [x] `DeltaVMEngine` frozen Transformer runtime + FP32-master AdamW online/sleep fast-weight updates + `DualQueueScheduler` co-execution (verified CoW learning isolation and measured P50/P99 decode isolation in [bench/README.md](../bench/README.md)).
+* [x] `DeltaVMEngine` + `DualQueueScheduler` co-execution loop (`test_engine.py`, `bench_engine.py`).
+* [x] `HFDeltaEngine` + `PagedLinear` drop-in adapter for frozen HuggingFace CausalLMs (`q_proj`, `o_proj`), KV-cached `generate_batch()`, CoW-isolated `learn()`, and `.safetensors` agent persistence—verified on `Qwen/Qwen2.5-0.5B-Instruct` (`examples/demo_qwen_mutable_agents.py`, `bench/bench_hf_qwen.py`).
 
 ### Phase 2 (`latentsock` / Multi-GPU) — **INTRA-NODE IMPLEMENTED; MULTI-NODE PLANNED**
 * [x] Zero-copy cross-process CUDA IPC delta handoff + `LatentGuard` (NaN/Inf rejection & norm clamping) + `CrossModelProjector` (`d_src -> hub -> d_dst`), verified in `test_latentsock.py` and `bench_latentsock.py`.

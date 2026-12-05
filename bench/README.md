@@ -24,6 +24,9 @@ TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu python bench/bench_engine.py
 
 # 6. Phase 2 latentsock (2-process CUDA IPC + LatentGuard + CrossModelProjector)
 TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu python bench/bench_latentsock.py
+
+# 7. Real HuggingFace CausalLM (Qwen2.5-0.5B-Instruct, 32 agents, 4x HBM oversubscription)
+TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu --extra hf python bench/bench_hf_qwen.py
 ```
 
 ---
@@ -109,3 +112,17 @@ TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu python bench/bench_latentsock.py
 | 9 MiB Delta CUDA IPC (2 OS processes) | 1065.1 | 5254.9 | Zero host-DRAM copy |
 | 9 MiB Delta Host D2H + H2D baseline | 2857.4 | 4545.1 | **2.68× slower** than CUDA IPC |
 | `LatentGuard` + `CrossModelProjector` | 826.3 | — | `2048 -> 512 -> 4096` BF16 (`256` tokens) |
+
+### 7. Real HuggingFace Model (`bench_hf_qwen.py`, `Qwen/Qwen2.5-0.5B-Instruct`, BF16)
+
+*Config:* Frozen `Qwen/Qwen2.5-0.5B-Instruct` (`24` layers, `q_proj` + `o_proj` = `48` slots/agent, `rank=8`), 32 stateful agents in an 8-agent HBM slab (**4× oversubscription**), `1.01 GB` allocated / `1.05 GB` peak VRAM, `32` generated tokens (`use_cache=True`).
+
+| Batch | Frozen Bypass (tok/s) | DeltaVM Paged SGMV (tok/s) | Throughput Retained |
+| ---: | ---: | ---: | ---: |
+| 1 | 26.2 | 22.9 | 87.5% |
+| 4 | 104.1 | 91.0 | 87.4% |
+| 8 | 204.4 | 177.8 | 87.0% |
+
+* **Fast-weight `learn()` (20 steps, FP32 AdamW):** `1884.6 ms` (`94.2 ms/step`), `loss 2.502 -> 0.020`.
+* **64-way CoW `fork_agent()` (48 slots/agent):** `377.4 µs` total (`5.90 µs/fork`, zero GPU bytes copied).
+* **`.safetensors` agent checkpoint:** `1.32 MiB` | `save = 3.55 ms` | `load = 3.30 ms` (verified bit-exact recall in `examples/demo_qwen_mutable_agents.py`).
