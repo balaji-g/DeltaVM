@@ -9,8 +9,13 @@
 
 pub mod page_table;
 pub mod scheduler;
+pub mod slab;
 pub mod types;
 
 pub use page_table::{PageTableError, WeightPageTable, WriteAction};
 pub use scheduler::{DecodeJob, DualQueueScheduler, ScheduledWork, SchedulerConfig, UpdateJob};
+pub use slab::{
+    BatchPlan, CowCopyOp, DmaOp, ReclaimReport, SlabError, SlabPager, SlabStats, SnapshotPageLoc,
+    WriteStepPlan,
+};
 pub use types::{AgentId, MemoryTier, PageMeta, SlotId, TimescaleClass, WeightPageId};

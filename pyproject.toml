@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling>=1.25"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "deltavm"
@@ -22,8 +22,11 @@ dev = [
     "ruff>=0.8",
 ]
 
-[tool.hatch.build.targets.wheel]
-packages = ["python/deltavm"]
+[tool.maturin]
+manifest-path = "crates/deltavm-py/Cargo.toml"
+python-source = "python"
+module-name = "deltavm._core"
+features = ["extension-module"]
 
 [tool.pytest.ini_options]
 testpaths = ["python/tests"]

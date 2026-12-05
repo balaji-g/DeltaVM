@@ -12,5 +12,6 @@ doc-valid-idents = [
     "UCX",
     "NCCL",
     "GPUDirect",
+    "PyO3",
     "..",
 ]

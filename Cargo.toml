@@ -4,6 +4,7 @@ members = [
     "crates/deltavm-core",
     "crates/deltavm-transport",
     "crates/deltavm-cli",
+    "crates/deltavm-py",
 ]
 
 [workspace.package]

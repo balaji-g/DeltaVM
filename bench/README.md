@@ -15,6 +15,9 @@ uv run --extra gpu python bench/bench_pcie_dma.py
 
 # 3. Triton paged per-agent low-rank SGMV forward overhead
 TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu python bench/bench_sgmv.py
+
+# 4. Phase 1 end-to-end TieredWeightPager (Rust PyO3 + async CUDA DMA + Triton SGMV)
+TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu python bench/bench_pager.py
 ```
 
 ---
@@ -68,3 +71,14 @@ TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu python bench/bench_sgmv.py
 | `4096×4096`, `r=16` | 32 | 1859.71 | 2333.39 | 473.69 | 25.5%* |
 
 *\*At `B=32` distinct `4096×4096` rank-16 agents, reading 32 unique `(A, B)` pairs moves `8.39 MB` vs. `33.55 MB` for the shared base weight—a theoretical HBM-bandwidth floor of `25.0%` (`25.5%` measured $\approx$ 98% roofline efficiency).*
+
+### 4. Phase 1 End-to-End `TieredWeightPager` (`bench_pager.py`, Rust PyO3 + CUDA DMA + Triton SGMV)
+
+*Config:* 64 stateful agents (`0.25 MiB/agent`, 4 slots × `2048×2048` rank-8 BF16) inside a 16-agent HBM pool (**4× HBM oversubscription**) backed by a 64-agent Pinned Host DRAM pool, batch size `B=8`.
+
+| Metric | p50 (µs) | p99 (µs) | Notes |
+| :--- | ---: | ---: | :--- |
+| HBM-hit step (Rust `prepare_batch` + 4× SGMV) | 172.5 | 328.1 | Zero DMA ops |
+| L1 Pinned-Host miss step (evict + H2D DMA + 4× SGMV) | 1134.0 | 1902.7 | 1,236 D2H evicts + 1,028 H2D loads |
+| 64-way CoW `fork_agent` (Python $\rightarrow$ Rust PyO3) | 0.33 / fork | — | `21.3 µs` total, zero GPU bytes copied |
+| CoW write fault (Rust fault + GPU D2D copy) | 40.5 | 119.4 | Verified bit-exact parent/sibling isolation |
