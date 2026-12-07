@@ -133,6 +133,15 @@ pub struct PyWriteStepPlan {
     pub target_hbm_slot: u32,
 }
 
+/// Result of `SlabPager.replace_agent_pages`.
+#[pyclass(name = "ReplacePagesPlan", frozen, get_all)]
+pub struct PyReplacePagesPlan {
+    pub dma_ops: Vec<PyDmaOp>,
+    pub new_hbm_slots: Vec<u32>,
+    pub freed_pages: Vec<u64>,
+    pub nvme_pages_to_delete: Vec<u64>,
+}
+
 /// Physical location of a snapshotted page.
 #[pyclass(name = "SnapshotPageLoc", frozen, get_all)]
 pub struct PySnapshotPageLoc {
@@ -239,6 +248,25 @@ impl PySlabPager {
             cow_copy: plan.cow_copy.map(PyCowCopyOp::from),
             target_page: plan.target_page.0,
             target_hbm_slot: plan.target_hbm_slot,
+        })
+    }
+
+    #[pyo3(signature = (agent_id, timescale="slow"))]
+    pub fn replace_agent_pages(
+        &mut self,
+        agent_id: u64,
+        timescale: &str,
+    ) -> PyResult<PyReplacePagesPlan> {
+        let ts = parse_timescale(timescale)?;
+        let plan = self
+            .inner
+            .replace_agent_pages(AgentId(agent_id), ts)
+            .map_err(map_slab_err)?;
+        Ok(PyReplacePagesPlan {
+            dma_ops: plan.dma_ops.into_iter().map(PyDmaOp::from).collect(),
+            new_hbm_slots: plan.new_hbm_slots,
+            freed_pages: plan.freed_pages.into_iter().map(|p| p.0).collect(),
+            nvme_pages_to_delete: plan.nvme_pages_to_delete.into_iter().map(|p| p.0).collect(),
         })
     }
 
@@ -350,6 +378,7 @@ fn core_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCowCopyOp>()?;
     m.add_class::<PyBatchPlan>()?;
     m.add_class::<PyWriteStepPlan>()?;
+    m.add_class::<PyReplacePagesPlan>()?;
     m.add_class::<PySnapshotPageLoc>()?;
     m.add_class::<PySlabStats>()?;
     m.add_class::<PySlabPager>()?;

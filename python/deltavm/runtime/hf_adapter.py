@@ -454,6 +454,7 @@ class HFDeltaEngine:
         texts: str | list[str],
         lr: float = 2e-3,
         steps: int = 12,
+        max_grad_norm: float = 1.0,
     ) -> tuple[float, float]:
         """Online session learning into `agent_id`'s `Fast` delta pages (CoW-isolated).
 
@@ -526,6 +527,8 @@ class HFDeltaEngine:
                     if step_idx == 0:
                         loss_before = float(loss.item())
                     loss.backward()
+                    if max_grad_norm > 0.0:
+                        torch.nn.utils.clip_grad_norm_(a_params + b_params, max_grad_norm)
                     opt.step()
 
             with torch.no_grad():
@@ -556,10 +559,11 @@ class HFDeltaEngine:
         agent_id: int,
         replay_texts: list[str],
         anchor_texts: list[str] | None = None,
-        lr: float = 2e-3,
+        lr: float = 5e-4,
         steps: int = 16,
-        kl_weight: float = 0.5,
+        kl_weight: float = 1.0,
         mini_batch_size: int = 16,
+        max_grad_norm: float = 1.0,
     ) -> tuple[float, float]:
         """Consolidate episodic memories into `agent_id`'s `Slow` delta and reset `Fast` to zero.
 
@@ -660,6 +664,8 @@ class HFDeltaEngine:
                         loss_before = float(ce_loss.item())
                     loss_after = float(ce_loss.item())
                     total_loss.backward()
+                    if max_grad_norm > 0.0:
+                        torch.nn.utils.clip_grad_norm_(a_params + b_params, max_grad_norm)
                     opt.step()
 
             with torch.no_grad():
@@ -672,6 +678,43 @@ class HFDeltaEngine:
         # Reset Fast session delta back to exact zero (CoW-isolated) after consolidation.
         self._init_zero_delta(agent_id)
         return loss_before, loss_after
+
+    def apply_consolidated_slow_delta(
+        self,
+        agent_id: int,
+        new_slow_a: torch.Tensor,
+        new_slow_b: torch.Tensor,
+        reset_fast: bool = True,
+    ) -> None:
+        """Atomically install externally consolidated Slow weights (e.g., from CUDA IPC worker).
+
+        Preserves any CoW-forked siblings sharing `agent_id`'s previous Slow pages.
+        """
+        slow_id = self._slow_companion.get(agent_id)
+        if slow_id is None:
+            slow_id = self.pager.create_agent("slow")
+            self._slow_companion[agent_id] = slow_id
+        self.pager.commit_external_delta(slow_id, new_slow_a, new_slow_b, timescale="slow")
+        if reset_fast:
+            self._init_zero_delta(agent_id)
+
+    def export_slow_tensors(self, agent_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Export `agent_id`'s current Slow (or zero-initialized) `(A, B)` GPU tensors."""
+        slow_id = self._slow_companion.get(agent_id)
+        if slow_id is None:
+            std = 1.0 / (self.d_in**0.5)
+            a = torch.empty(
+                (self.slots_per_agent, self.rank, self.d_in),
+                dtype=self.dtype,
+                device=self.device,
+            ).normal_(0.0, std)
+            b = torch.zeros(
+                (self.slots_per_agent, self.rank, self.d_out),
+                dtype=self.dtype,
+                device=self.device,
+            )
+            return a, b
+        return self.pager.export_agent_tensors(slow_id)
 
     @torch.no_grad()
     def generate_batch(

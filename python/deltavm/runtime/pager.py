@@ -146,6 +146,53 @@ class TieredWeightPager:
                 path.unlink()
         return len(freed_pages)
 
+    def commit_external_delta(
+        self,
+        agent_id: int,
+        new_a: torch.Tensor,
+        new_b: torch.Tensor,
+        timescale: str = "slow",
+    ) -> list[int]:
+        """Atomically swap `agent_id`'s pages to externally consolidated GPU tensors.
+
+        Used when a background consolidation worker delivers updated weights via
+        `latentsock` (CUDA IPC / NCCL). Any CoW-forked children referencing old pages
+        stay completely untouched; uniquely owned old pages are reclaimed immediately.
+        """
+        expected_a = (self.slots_per_agent, self.rank, self.d_in)
+        expected_b = (self.slots_per_agent, self.rank, self.d_out)
+        if tuple(new_a.shape) != expected_a or tuple(new_b.shape) != expected_b:
+            raise ValueError(
+                f"External delta shape mismatch: got {tuple(new_a.shape)} / {tuple(new_b.shape)}, "
+                f"expected {expected_a} / {expected_b}"
+            )
+
+        plan = self._pager.replace_agent_pages(agent_id, timescale)
+        self._execute_dma_ops(plan.dma_ops)
+
+        # Copy incoming GPU delta tensors D2D into the freshly allocated HBM slab slots.
+        a_src = new_a.to(device=self.device, dtype=self.dtype, non_blocking=True)
+        b_src = new_b.to(device=self.device, dtype=self.dtype, non_blocking=True)
+        for slot_idx, hbm_slot in enumerate(plan.new_hbm_slots):
+            self.a_hbm[hbm_slot].copy_(a_src[slot_idx], non_blocking=True)
+            self.b_hbm[hbm_slot].copy_(b_src[slot_idx], non_blocking=True)
+
+        for page_id in plan.nvme_pages_to_delete:
+            path = self._nvme_path(page_id)
+            if path.exists():
+                path.unlink()
+
+        return list(plan.new_hbm_slots)
+
+    def export_agent_tensors(self, agent_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather an agent's current `(A, B)` pages into contiguous GPU tensors for IPC."""
+        resolved = self.prepare_batch([agent_id])[0]
+        idx_t = torch.tensor(resolved, dtype=torch.long, device=self.device)
+        return (
+            self.a_hbm.index_select(0, idx_t).contiguous(),
+            self.b_hbm.index_select(0, idx_t).contiguous(),
+        )
+
     def prepare_write_slot(self, agent_id: int, slot_id: int) -> tuple[int, bool]:
         """Prepare a single logical slot in HBM for mutation (performing CoW D2D copy if shared).
 

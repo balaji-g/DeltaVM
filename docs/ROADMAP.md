@@ -24,27 +24,29 @@ flowchart LR
 
 ---
 
-## M1 — Continual Learning & Dual-Timescale Composition *(In Progress — Single GPU)*
+## M1 — Continual Learning & Dual-Timescale Composition *(In Progress — Track B Baseline Established)*
 
 * **Hard Problem:** Sequential single-timescale LoRA updates (`learn()`) suffer from catastrophic forgetting of earlier facts and degrade held-out general language modeling perplexity.
 * **Deliverables:**
-  1. `bench/bench_forgetting.py` — Deterministic 50-fact sequential learning benchmark (10 episodes × 5 private facts) measuring old-fact recall, overall 50-fact recall, and held-out general perplexity drift on `Qwen/Qwen2.5-0.5B-Instruct`.
-  2. **Dual-Timescale (`Fast` + `Slow`) Additive Composition** in `HFDeltaEngine` (inspired by *Continuum Memory Systems*): separate `Fast` session delta pages and `Slow` consolidated delta pages composed additively at inference via `paged_lora_add_`.
-  3. **Sleep Consolidation (`sleep_consolidate`)**: KL-anchored replay consolidation transferring `Fast` session facts into `Slow` pages, then resetting `Fast` to zero.
-* **Pass / Fail Gate:**
-  * Clearly beat naive sequential `learn()` on 50-fact retention (target $\ge 80\%$ recall) while keeping held-out general perplexity drift `< 5%`.
+  * [x] `bench/bench_forgetting.py` — Zero-leakage 50-fact sequential benchmark comparing `icl`, `rag`, `naive`, `bounded_replay`, and `dual_kl` on `Qwen/Qwen2.5-0.5B-Instruct` (`assert` enforcing disjoint calibration anchors vs. held-out eval texts).
+  * [x] Dual-timescale (`Fast` + `Slow`) additive composition + gradient-clipped KL-anchored `sleep_consolidate()` in `HFDeltaEngine`.
+  * [ ] Tighten PPL drift from `+14.74%` to `< 5%`, replace raw replay list with bounded/synthetic self-study replay, and scale evaluation to `Qwen2.5-7B` + standard benchmarks (RULER / LongMemEval / MMLU).
+* **Current Status vs. Gate:**
+  * Recall: **`50/50 (100%)`** (`dual_kl` at 15 prompt tokens) vs. `36/50 (72%)` (`rag`), `19/50 (38%)` (`bounded_replay`), `5/50 (10%)` (`naive`) — **EXCEEDS `>= 80%` recall gate**.
+  * General PPL drift: **`+14.74%`** (down 4× from `+56.83%` naive) — **not yet under `< 5%` gate**.
 
 ---
 
-## M2 — Non-Blocking Disaggregated Consolidation *(Planned — Single GPU $\rightarrow$ 2 Procs)*
+## M2 — Non-Blocking Disaggregated Consolidation *(Implemented on 1 GPU; Ready for 2-GPU Validation)*
 
-* **Hard Problem:** Running `learn()` inline on the serving GPU (~94 ms/step on 0.5B) stalls concurrent decode requests and spikes P99 latency.
+* **Hard Problem:** Running `learn()` inline on the serving GPU stalls concurrent decode requests (`230.9 ms` open-loop P99 vs. `38.2 ms` clean baseline — `6.0×` HOL stall).
 * **Deliverables:**
-  1. Atomic page-swap primitive in Rust `SlabPager` (`swap_agent_pages`) so updated weights replace live pages cleanly between decode steps.
-  2. Background consolidation worker process that trains updated fast/slow deltas asynchronously and teleports the resulting `1.3–9 MiB` delta back to the serving process over `latentsock` CUDA IPC.
-  3. `bench/bench_nonblocking.py` measuring decode P99 with vs. without concurrent background consolidation.
-* **Pass / Fail Gate:**
-  * `< 5%` P99 decode latency regression while background consolidation runs continuously (vs. blocking inline stalls in V0).
+  * [x] Atomic `replace_agent_pages()` in Rust `SlabPager` & `deltavm-py` + `commit_external_delta()` in `TieredWeightPager` (preserves CoW forks untouched).
+  * [x] `DisaggregatedConsolidator` (`python/deltavm/runtime/consolidation_worker.py`) — separate OS process delivering updated deltas over CUDA IPC + `LatentGuard`.
+  * [x] `bench/bench_nonblocking.py` — Open-loop Poisson arrival harness measuring true end-to-end wait + execution P99.
+  * [ ] Re-run `--worker-device cuda:1` on a 2-GPU node (or CUDA Green Contexts / MPS) to eliminate single-GPU SM sharing and verify `< 5%` P99 regression.
+* **Current Status vs. Gate (1-GPU `cuda:0` shared SMs):**
+  * Open-loop P99 dropped `230.88 ms -> 144.11 ms` (**1.60× reduction** even sharing 1 GPU) with **`280.2 µs`** atomic IPC swap; hardware-isolated 2-GPU run pending cluster access.
 
 ---
 

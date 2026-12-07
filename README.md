@@ -2,32 +2,33 @@
 
 **Mutable-weight inference hypervisor and zero-text tensor transport for stateful AI agents on commodity GPUs.**
 
-> **Status:** Single-GPU runtime complete (`v0.1.0-dev`), verified end-to-end on `Qwen/Qwen2.5-0.5B-Instruct` (`87.0%` throughput retained at `B=8` distinct agents, `1.32 MiB/agent`, `5.90 µs/fork`) plus intra-node CUDA IPC (`latentsock`). Every number in this repo maps to a runnable script in [bench/README.md](bench/README.md).
+> **Status:** Single-GPU runtime & M2 disaggregated CUDA IPC consolidation implemented (`v0.1.0-dev`), verified end-to-end on `Qwen/Qwen2.5-0.5B-Instruct` (`82.9%–84.2%` throughput retained under real 8× HBM oversubscription, `50/50` 100% recall with `dual_kl` vs. `72%` RAG / `10%` naive LoRA, and `280 µs` atomic CUDA IPC page swap). Every number in this repo maps to a runnable script in [bench/README.md](bench/README.md).
 
 ---
 
 ## Implemented Today
 
 * **Rust Control Plane (`crates/deltavm-core`, `forbid(unsafe_code)`):**
-  * `SlabPager` — 3-tier physical slot allocator (`HBM`, `PinnedHost`, `Nvme`), $O(\log N)$ `BTreeSet` LRU eviction, batch pinning, $O(\text{slots})$ CoW `fork_agent()`, immutable `snapshot_agent()`, and refcounted reclamation.
+  * `SlabPager` — 3-tier physical slot allocator (`HBM`, `PinnedHost`, `Nvme`), $O(\log N)$ `BTreeSet` LRU eviction, batch pinning, $O(\text{slots})$ CoW `fork_agent()`, immutable `snapshot_agent()`, atomic `replace_agent_pages()` (preserves CoW forks while swapping in externally consolidated weights), and refcounted reclamation.
   * `DualQueueScheduler` — priority decode batching with deadline-guarded, chunk-capped weight updates.
 * **PyO3 Bridge (`crates/deltavm-py` $\rightarrow$ `deltavm._core`):**
-  * Exposes `SlabPager` and `DualQueueScheduler` via `maturin`. Rust emits flat integer `DmaOp` / `CowCopyOp` plans—zero raw GPU pointers cross the FFI boundary.
+  * Exposes `SlabPager` and `DualQueueScheduler` via `maturin`. Rust emits flat integer `DmaOp` / `CowCopyOp` / `ReplacePagesPlan` instructions—zero raw GPU pointers cross the FFI boundary.
 * **Single-GPU Runtime (`python/deltavm/`):**
-  * `TieredWeightPager` (`runtime/pager.py`) — L0 VRAM & L1 pinned host slabs, dedicated async `dma_stream` + `cudaEvent` handoff, GPU D2D CoW copies, and atomic raw-binary L2 NVMe files.
+  * `TieredWeightPager` (`runtime/pager.py`) — L0 VRAM & L1 pinned host slabs, dedicated async `dma_stream` + `cudaEvent` handoff, GPU D2D CoW copies, `commit_external_delta()` atomic swaps, and atomic raw-binary L2 NVMe files.
   * `paged_lora_add_` (`kernels/sgmv.py`) — Triton Split-K paged SGMV kernel with coalesced `(num_pages, rank, D_in)` / `(num_pages, rank, D_out)` layouts.
-  * `HFDeltaEngine` (`runtime/hf_adapter.py`) — wraps any frozen HuggingFace CausalLM (`q_proj`, `o_proj`) via `PagedLinear` for KV-cached `generate_batch()`, CoW-isolated `learn()`, and `.safetensors` agent save/load (`examples/demo_qwen_mutable_agents.py`).
-  * `DeltaVMEngine` (`runtime/engine.py`) — standalone frozen BF16 Transformer wired to `DualQueueScheduler` for co-scheduled decode/update testing.
+  * `HFDeltaEngine` (`runtime/hf_adapter.py`) — wraps any frozen HuggingFace CausalLM (`q_proj`, `o_proj`) via `PagedLinear` for KV-cached `generate_batch()`, dual-timescale (`Fast` + `Slow`) additive composition, gradient-clipped `learn()`, KL-anchored `sleep_consolidate()`, and `.safetensors` agent save/load.
+  * `DisaggregatedConsolidator` (`runtime/consolidation_worker.py`) — separate OS worker process (`cuda:0` on 1 GPU, `cuda:1` on multi-GPU) consolidating weights asynchronously and teleporting updated deltas back via CUDA IPC + `LatentGuard`.
+  * `DeltaVMEngine` (`runtime/engine.py`) — standalone frozen BF16 Transformer wired to `DualQueueScheduler` for open-loop co-scheduled decode/update evaluation.
 * **Intra-Node `latentsock` (`python/deltavm/transport/latentsock.py`):**
   * Cross-process zero-copy CUDA IPC delta handoff (`2.68×` faster than host D2H+H2D on 9 MiB deltas), `LatentGuard` (NaN/Inf rejection + L2 norm clamp), and `CrossModelProjector` (`d_src -> hub -> d_dst`).
 
 ## Open Hard Problems (Not Solved Yet)
 
-Being transparent about what remains before production scale:
-1. **Continual learning stability:** Plain AdamW next-token updates on a standard pretrained model memorize facts quickly (`loss 2.50 -> 0.00`) but degrade/overfit if repeated hundreds of times without meta-trained base weights (*TTT-E2E*), self-study distillation (*Cartridges*), or multi-timescale consolidation (*Continuum Memory Systems*).
-2. **Forward/backward co-execution P99:** On one GPU without SM partitioning (CUDA Green Contexts / MPS) or disaggregated update workers, an active backward update (`~94 ms/step` on 0.5B) stalls concurrent decode requests arriving mid-step.
+Being transparent about what remains before publication/production scale:
+1. **Continual learning without full replay & `< 5%` PPL drift:** `dual_kl` hits `50/50 (100%)` recall on `Qwen2.5-0.5B` (vs. `72%` RAG, `10%` naive LoRA) with `+14.74%` held-out PPL drift (down from `+56.83%`), but still relies on an episodic replay list and exceeds our `< 5%` PPL drift gate. Next: synthetic self-study replay (*Cartridges*-style), tighter KL/trust-region bounds, and 7B–8B evaluation on standard benchmarks (LongMemEval / RULER / MMLU).
+2. **True hardware SM isolation for M2:** `DisaggregatedConsolidator` already cuts single-GPU open-loop decode P99 by `1.60×` (`230.9 ms -> 144.1 ms`) with `280 µs` atomic swaps, but sharing one GPU still incurs SM contention; running `--worker-device cuda:1` on a 2-GPU node (or CUDA Green Contexts / MPS) is needed to hit `< 5%` P99 regression.
 3. **Production serving kernel stack:** Replacing HuggingFace's padded `model.generate()` with continuous ragged batching, CUDA Graphs, and quantized (FP8/INT4) base weights.
-4. **Multi-node fabric:** Adding UCX / NCCL / GPUDirect RDMA backends behind `StateTransport` and `latentsock` (including disaggregated sleep-worker $\rightarrow$ decode-node delta teleportation).
+4. **Multi-node fabric:** Adding UCX / NCCL / GPUDirect RDMA backends behind `StateTransport` and `latentsock`.
 
 ---
 
@@ -44,9 +45,10 @@ flowchart TB
     end
 
     subgraph Exec["GPU Execution Plane (python/deltavm)"]
-        HF["Frozen HF CausalLM + PagedLinear"]
-        Pager["TieredWeightPager\nasync dma_stream + cudaEvent"]
+        HF["Frozen HF CausalLM + PagedLinear\n(Fast + Slow additive composition)"]
+        Pager["TieredWeightPager\nasync dma_stream + cudaEvent + atomic swap"]
         SGMV["paged_lora_add_\nTriton Split-K SGMV"]
+        Worker["DisaggregatedConsolidator\nseparate OS proc (cuda:0 or cuda:1)"]
         LS["latentsock\nCUDA IPC · LatentGuard · CrossModelProjector"]
     end
 
@@ -66,7 +68,8 @@ flowchart TB
     Pager <--> L2
     L0 --> SGMV
     SGMV --> HF
-    L0 <-->|"zero-copy cross-process IPC"| LS
+    Worker <-->|"CUDA IPC deltas + LatentGuard"| LS
+    L0 <-->|"atomic replace_agent_pages"| LS
 ```
 
 See [docs/RFC-001-architecture.md](docs/RFC-001-architecture.md) for invariants and stream-sync diagrams, and [docs/ROADMAP.md](docs/ROADMAP.md) for gate-driven milestones (M1–M4).
@@ -87,12 +90,13 @@ DeltaVM/
 │   │   ├── memory.py               # Delta footprint estimation helpers
 │   │   ├── kernels/sgmv.py         # Triton coalesced Split-K paged SGMV kernel
 │   │   ├── runtime/pager.py        # TieredWeightPager (HBM <-> Pinned DRAM <-> NVMe)
-│   │   ├── runtime/engine.py       # DeltaVMEngine + DualQueueScheduler loop
-│   │   ├── runtime/hf_adapter.py   # PagedLinear + HFDeltaEngine (HuggingFace CausalLM)
-│   │   └── transport/latentsock.py # PacketMetadata, LatentGuard, CrossModelProjector
-│   └── tests/                      # CPU PyO3 tests + CUDA SGMV/pager/engine/HF/IPC tests
+│   │   ├── runtime/engine.py              # DeltaVMEngine + DualQueueScheduler loop
+│   │   ├── runtime/hf_adapter.py          # PagedLinear + HFDeltaEngine (Fast+Slow + sleep)
+│   │   ├── runtime/consolidation_worker.py# M2 DisaggregatedConsolidator (CUDA IPC worker)
+│   │   └── transport/latentsock.py        # PacketMetadata, LatentGuard, CrossModelProjector
+│   └── tests/                             # CPU PyO3 tests + CUDA SGMV/pager/engine/HF/IPC tests
 ├── examples/               # Runnable Qwen2.5 mutable-agent demo
-├── bench/                  # Reproducible benchmarks & RTX 5070 Ti baselines
+├── bench/                  # Reproducible benchmarks, JSON harness & RTX 5070 Ti baselines
 ├── docs/                   # Architecture RFCs
 └── scripts/                # Copyright & SPDX header check
 ```

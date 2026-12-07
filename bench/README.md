@@ -25,8 +25,14 @@ TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu python bench/bench_engine.py
 # 6. Phase 2 latentsock (2-process CUDA IPC + LatentGuard + CrossModelProjector)
 TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu python bench/bench_latentsock.py
 
-# 7. Real HuggingFace CausalLM (Qwen2.5-0.5B-Instruct, 32 agents, 4x HBM oversubscription)
-TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu --extra hf python bench/bench_hf_qwen.py
+# 7. Real HuggingFace CausalLM (Qwen2.5-0.5B-Instruct, 64 agents, 8x Zipfian/Uniform HBM oversubscription)
+TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu --extra hf python bench/bench_hf_qwen.py --local-only --save-json
+
+# 8. M2 Open-loop Poisson latency: Inline blocking vs. Disaggregated CUDA IPC worker
+TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu python bench/bench_nonblocking.py --save-json
+
+# 9. M1 Track B: 50-fact sequential continual learning vs. ICL & RAG baselines
+TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu --extra hf python bench/bench_forgetting.py --save-json
 ```
 
 ---
@@ -113,16 +119,40 @@ TRITON_DEFAULT_FP_FUSION=1 uv run --extra gpu --extra hf python bench/bench_hf_q
 | 9 MiB Delta Host D2H + H2D baseline | 2857.4 | 4545.1 | **2.68× slower** than CUDA IPC |
 | `LatentGuard` + `CrossModelProjector` | 826.3 | — | `2048 -> 512 -> 4096` BF16 (`256` tokens) |
 
-### 7. Real HuggingFace Model (`bench_hf_qwen.py`, `Qwen/Qwen2.5-0.5B-Instruct`, BF16)
+### 7. Real HuggingFace Model with True 8× HBM Oversubscription (`bench_hf_qwen.py`, `Qwen/Qwen2.5-0.5B-Instruct`, BF16)
 
-*Config:* Frozen `Qwen/Qwen2.5-0.5B-Instruct` (`24` layers, `q_proj` + `o_proj` = `48` slots/agent, `rank=8`), 32 stateful agents in an 8-agent HBM slab (**4× oversubscription**), `1.01 GB` allocated / `1.05 GB` peak VRAM, `32` generated tokens (`use_cache=True`).
+*Config:* Frozen `Qwen/Qwen2.5-0.5B-Instruct` (`24` layers, `q_proj` + `o_proj` = `48` slots/agent, `rank=8`), **64 stateful agents inside an 8-agent HBM slab (8× oversubscription)**, `1.01 GB` allocated / `1.05 GB` peak VRAM, `B=4`, `16` generated tokens × `12` steps (`use_cache=True`). Frozen bypass baseline: **`103.9 tok/s`**.
 
-| Batch | Frozen Bypass (tok/s) | DeltaVM Paged SGMV (tok/s) | Throughput Retained |
-| ---: | ---: | ---: | ---: |
-| 1 | 26.2 | 22.9 | 87.5% |
-| 4 | 104.1 | 91.0 | 87.4% |
-| 8 | 204.4 | 177.8 | 87.0% |
+| Regime | Throughput | Retained vs. Bypass | HBM Hit % | Live DMA Loads | Live DMA Evicts |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `warm_hbm` (upper bound) | 90.1 tok/s | 86.8% | 100.0% | 0 | 0 |
+| `zipf_1.1_8x` (64 agents, $\alpha=1.1$) | 86.1 tok/s | 82.9% | 39.6% | 1,392 | 1,392 |
+| `uniform_8x` (64 agents, worst-case) | 87.5 tok/s | 84.2% | 18.8% | 1,872 | 1,872 |
 
-* **Fast-weight `learn()` (20 steps, FP32 AdamW):** `1884.6 ms` (`94.2 ms/step`), `loss 2.502 -> 0.020`.
-* **64-way CoW `fork_agent()` (48 slots/agent):** `377.4 µs` total (`5.90 µs/fork`, zero GPU bytes copied).
-* **`.safetensors` agent checkpoint:** `1.32 MiB` | `save = 3.55 ms` | `load = 3.30 ms` (verified bit-exact recall in `examples/demo_qwen_mutable_agents.py`).
+* **`.safetensors` agent checkpoint:** `1.32 MiB` | `save = 6.15 ms` | `load = 4.36 ms`.
+
+### 8. M2 Open-Loop Poisson Decode Latency (`bench_nonblocking.py`, True Wait + Exec)
+
+*Config:* 12-layer `hidden=1024` BF16 `FrozenBackbone`, open-loop Poisson arrivals (`120 req/s`, `n=80`), comparing decode-only vs. inline blocking `update_agent()` vs. `DisaggregatedConsolidator` (separate OS worker process over CUDA IPC + Rust `replace_agent_pages`, sharing `cuda:0` on 1 GPU).
+
+| Mode | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Atomic Swap p50 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `decode_only` | 19.30 | 25.37 | 38.18 | 40.86 | — |
+| `inline_blocking` (HOL stalls) | 24.73 | 197.31 | 230.88 | 234.03 | — |
+| `disaggregated_ipc` (`cuda:0` shared) | 42.07 | 141.32 | 144.11 | 146.40 | **280.2 µs** |
+
+*Note:* Even sharing a single GPU without MPS, disaggregated consolidation cuts open-loop decode P99 by **1.60×** (`230.88 ms -> 144.11 ms`) with `280.2 µs` atomic page swaps; `--worker-device cuda:1` eliminates single-GPU SM contention on multi-GPU nodes.
+
+### 9. M1 Track B: 50-Fact Continual Learning vs. ICL & RAG (`bench_forgetting.py`)
+
+*Config:* `Qwen/Qwen2.5-0.5B-Instruct` (BF16, `rank=16`), 10 sequential episodes × 5 unique synthetic vault codes (`50` facts total), evaluated with strictly disjoint held-out perplexity texts (`Frozen Base PPL = 15.243`; calibration anchors disjoint from eval split via `assert`).
+
+| Mode | Old (1–10) | New (41–50) | All 50 Recall | Held-Out PPL Drift | Prompt Tokens | Wall Time |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `icl` (full 50-fact prompt) | 0.0% | 0.0% | 0/50 (0.0%) | +0.00% | 783.0 | 26.0s |
+| `rag` (top-3 keyword retrieval) | 80.0% | 70.0% | 36/50 (72.0%) | +0.00% | 62.4 | 22.5s |
+| `naive` (grad-clip LoRA, no replay) | 0.0% | 50.0% | 5/50 (10.0%) | +56.83% | 15.0 | 22.6s |
+| `bounded_replay` (ring=15) | 0.0% | 100.0% | 19/50 (38.0%) | +66.59% | 15.0 | 45.6s |
+| `dual_kl` (`Fast`+`Slow` + KL sleep) | **100.0%** | **100.0%** | **50/50 (100.0%)** | **+14.74%** | **15.0** | 95.0s |
+
+*Notes:* `dual_kl` uses **52× fewer prompt tokens than ICL** and **4.2× fewer than RAG**, reaches **100% 50-fact recall** (vs. `72%` RAG and `10%` naive LoRA), and cuts held-out PPL drift ~4× vs. naive/bounded replay (`+14.74%`, still above our `< 5%` M1 target). All scripts support `--save-json` via `bench/harness.py` to export structured hardware/software telemetry into `bench/results/`.

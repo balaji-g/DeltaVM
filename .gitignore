@@ -67,4 +67,5 @@ Thumbs.db
 .vscode/
 .idea/
 scratch/
+bench/results/
 *.log

@@ -74,3 +74,24 @@ def test_pyo3_invalid_timescale_raises() -> None:
     pager = SlabPager(1, 2, 2)
     with pytest.raises(ValueError, match="invalid timescale"):
         pager.create_agent("ultra_fast")
+
+
+def test_pyo3_replace_agent_pages_preserves_cow_forks() -> None:
+    pager = SlabPager(slots_per_agent=2, hbm_capacity_slots=6, host_capacity_slots=4)
+    a1, _, _ = pager.create_agent("slow")
+    a2, _, _ = pager.create_agent("slow")
+    a2_fork = pager.fork_agent(a2)
+
+    r1 = pager.replace_agent_pages(a1, "slow")
+    assert len(r1.freed_pages) == 2
+    assert len(r1.new_hbm_slots) == 2
+
+    # Replacing forked a2 must keep shared pages alive for a2_fork.
+    r2 = pager.replace_agent_pages(a2, "slow")
+    assert len(r2.freed_pages) == 0
+    assert len(r2.new_hbm_slots) == 2
+    assert pager.slot_tier(a2_fork, 0) == "hbm"
+
+    for aid in (a1, a2, a2_fork):
+        pager.drop_agent(aid)
+    assert pager.stats().live_pages == 0

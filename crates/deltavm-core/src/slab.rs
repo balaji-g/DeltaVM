@@ -126,6 +126,21 @@ pub struct ReclaimReport {
     pub nvme_pages_to_delete: Vec<WeightPageId>,
 }
 
+/// Plan returned by [`SlabPager::replace_agent_pages`] when atomically swapping
+/// in externally consolidated weights (e.g., from a background consolidation worker
+/// over `latentsock` CUDA IPC / RDMA).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacePagesPlan {
+    /// DMA evictions needed to free HBM slots for the incoming weight pages.
+    pub dma_ops: Vec<DmaOp>,
+    /// Fresh L0 HBM slab slots where the execution plane must copy incoming pages.
+    pub new_hbm_slots: Vec<u32>,
+    /// Old physical page IDs whose refcount dropped to zero and were reclaimed.
+    pub freed_pages: Vec<WeightPageId>,
+    /// Reclaimed page IDs that also have L2 NVMe files to delete.
+    pub nvme_pages_to_delete: Vec<WeightPageId>,
+}
+
 /// Snapshot of current slab utilization for metrics and tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlabStats {
@@ -436,6 +451,87 @@ impl SlabPager {
             }),
             target_page: dst_page,
             target_hbm_slot: dst_hbm_slot,
+        })
+    }
+
+    /// Atomically replace all logical slots of `agent` with fresh private HBM pages.
+    ///
+    /// Used when an asynchronous consolidation worker delivers newly computed weights
+    /// over `latentsock` (CUDA IPC / RDMA):
+    /// * Any CoW-forked children sharing `agent`'s old pages remain completely untouched
+    ///   (their refcounts stay `>= 1`).
+    /// * Any old pages uniquely owned by `agent` are reclaimed immediately.
+    pub fn replace_agent_pages(
+        &mut self,
+        agent: AgentId,
+        timescale: TimescaleClass,
+    ) -> Result<ReplacePagesPlan, SlabError> {
+        let old_pages = self
+            .agents
+            .get(&agent)
+            .ok_or(SlabError::AgentNotFound(agent))?
+            .clone();
+
+        // First allocate fresh HBM slots for the incoming pages while pinning both
+        // the newly allocated slots and any old pages that are still shared by forks.
+        let mut pinned = HashSet::with_capacity(self.slots_per_agent as usize * 2);
+        for &p in &old_pages {
+            if self.pages.get(&p).is_some_and(|meta| meta.refcount > 1) {
+                pinned.insert(p);
+            }
+        }
+
+        // Reclaim uniquely owned old pages first so we reuse their HBM/host slots
+        // without unnecessary evictions!
+        let mut freed_pages = Vec::new();
+        let mut nvme_pages_to_delete = Vec::new();
+        for &old_p in &old_pages {
+            if let Some(was_on_nvme) = self.decrement_refcount(old_p) {
+                freed_pages.push(old_p);
+                if was_on_nvme {
+                    nvme_pages_to_delete.push(old_p);
+                }
+            }
+        }
+
+        let mut dma_ops = Vec::new();
+        let mut new_pages = Vec::with_capacity(self.slots_per_agent as usize);
+        let mut new_hbm_slots = Vec::with_capacity(self.slots_per_agent as usize);
+
+        for _ in 0..self.slots_per_agent {
+            let hbm_slot = self.acquire_hbm_slot(&pinned, &mut dma_ops)?;
+            let now = self.advance_tick();
+            let page_id = WeightPageId(self.next_page_id);
+            self.next_page_id += 1;
+
+            self.pages.insert(
+                page_id,
+                PhysicalPage {
+                    tier: MemoryTier::Hbm,
+                    hbm_slot: Some(hbm_slot),
+                    host_slot: None,
+                    timescale,
+                    refcount: 1,
+                    last_access_tick: now,
+                    immutable: false,
+                    on_nvme: false,
+                },
+            );
+            self.hbm_lru.insert((now, page_id));
+            pinned.insert(page_id);
+            new_pages.push(page_id);
+            new_hbm_slots.push(hbm_slot);
+        }
+
+        if let Some(slots) = self.agents.get_mut(&agent) {
+            *slots = new_pages;
+        }
+
+        Ok(ReplacePagesPlan {
+            dma_ops,
+            new_hbm_slots,
+            freed_pages,
+            nvme_pages_to_delete,
         })
     }
 
@@ -774,5 +870,37 @@ mod tests {
                 hbm_slots: 4,
             }
         );
+    }
+
+    #[test]
+    fn replace_agent_pages_preserves_cow_forks_and_reclaims_unshared_slots() {
+        let mut pager = SlabPager::new(2, 6, 4);
+        let (a1, _, _) = pager.create_agent(TimescaleClass::Slow).unwrap();
+        let (a2, _, _) = pager.create_agent(TimescaleClass::Slow).unwrap();
+        let a2_fork = pager.fork_agent(a2).unwrap();
+
+        // Replacing unshared a1 reclaims both old pages and reuses slots cleanly.
+        let r1 = pager.replace_agent_pages(a1, TimescaleClass::Slow).unwrap();
+        assert_eq!(r1.freed_pages.len(), 2);
+        assert_eq!(r1.new_hbm_slots.len(), 2);
+        assert_eq!(pager.stats().live_pages, 4);
+
+        // Replacing forked a2 must NOT free shared pages still owned by a2_fork.
+        let r2 = pager.replace_agent_pages(a2, TimescaleClass::Slow).unwrap();
+        assert_eq!(r2.freed_pages.len(), 0);
+        assert_eq!(r2.new_hbm_slots.len(), 2);
+        assert_eq!(pager.stats().live_pages, 6);
+        assert_eq!(
+            pager.slot_tier(a2_fork, SlotId(0)).unwrap(),
+            MemoryTier::Hbm
+        );
+
+        pager.drop_agent(a1).unwrap();
+        pager.drop_agent(a2).unwrap();
+        pager.drop_agent(a2_fork).unwrap();
+        let stats = pager.stats();
+        assert_eq!(stats.live_pages, 0);
+        assert_eq!(stats.hbm_used_slots, 0);
+        assert_eq!(stats.host_used_slots, 0);
     }
 }
